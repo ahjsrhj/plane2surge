@@ -20,9 +20,7 @@ permissions:
 
 jobs:
   release:
-    runs-on: macos-15-intel
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+    runs-on: macos-26
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -93,6 +91,70 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
           echo "Resolved $TAG (version $VERSION, build $GITHUB_RUN_NUMBER, prerelease=$PRERELEASE)"
+
+      - name: Select Swift 6+ toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          extract_swift_version() {
+            sed -nE 's/.*Swift version ([0-9]+(\.[0-9]+)+).*/\1/p' | head -n 1
+          }
+
+          is_supported() {
+            local version="$1"
+            [[ -n "$version" ]] || return 1
+            awk -v version="$version" 'BEGIN {
+              split(version, parts, ".")
+              exit !((parts[1] + 0) >= 6)
+            }'
+          }
+
+          if command -v swift >/dev/null 2>&1; then
+            default_output="$(swift --version 2>&1 || true)"
+            default_version="$(printf '%s\n' "$default_output" | extract_swift_version)"
+            if is_supported "$default_version"; then
+              echo "Using the runner's default Swift toolchain ($default_version)."
+              printf '%s\n' "$default_output"
+              exit 0
+            fi
+            echo "Default Swift is older than 6.0 or unavailable (${default_version:-unknown}); searching installed Xcode toolchains."
+          else
+            echo "Default Swift is not available; searching installed Xcode toolchains."
+          fi
+
+          best_xcode=""
+          best_version=""
+          shopt -s nullglob
+          for xcode_app in /Applications/Xcode_*.app; do
+            developer_dir="$xcode_app/Contents/Developer"
+            [[ -x "$developer_dir/usr/bin/swift" ]] || continue
+            output="$(DEVELOPER_DIR="$developer_dir" "$developer_dir/usr/bin/swift" --version 2>&1 || true)"
+            version="$(printf '%s\n' "$output" | extract_swift_version)"
+            is_supported "$version" || continue
+            if [[ -z "$best_version" ]] || awk -v candidate="$version" -v current="$best_version" 'BEGIN {
+              split(candidate, candidate_parts, ".")
+              split(current, current_parts, ".")
+              for (index = 1; index <= 3; index++) {
+                if ((candidate_parts[index] + 0) > (current_parts[index] + 0)) exit 0
+                if ((candidate_parts[index] + 0) < (current_parts[index] + 0)) exit 1
+              }
+              exit 1
+            }'; then
+              best_xcode="$developer_dir"
+              best_version="$version"
+            fi
+          done
+
+          if [[ -z "$best_xcode" ]]; then
+            echo "::error::No installed Xcode provides Swift 6.0 or newer." >&2
+            exit 1
+          fi
+
+          echo "DEVELOPER_DIR=$best_xcode" >> "$GITHUB_ENV"
+          export DEVELOPER_DIR="$best_xcode"
+          echo "Selected Swift $best_version from $best_xcode."
+          swift --version
 
       - name: Run Swift tests
         run: swift test
