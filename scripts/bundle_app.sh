@@ -98,6 +98,8 @@ if [[ -f "$PROJECT_ROOT/Resources/AppIcon.icns" ]]; then
     /usr/libexec/PlistBuddy -c "Delete :CFBundleIconFile" "$APP_INFO_PLIST" >/dev/null 2>&1 || true
     /usr/libexec/PlistBuddy -c "Add :CFBundleIconFile string AppIcon" "$APP_INFO_PLIST"
     plutil -lint "$APP_INFO_PLIST" >/dev/null
+else
+    printf 'warning: missing app icon: %s\n' "$PROJECT_ROOT/Resources/AppIcon.icns" >&2
 fi
 
 strip -x "$APP_BUNDLE/Contents/MacOS/Plane2SurgeApp"
