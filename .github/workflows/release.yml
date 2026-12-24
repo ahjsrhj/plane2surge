@@ -1,0 +1,338 @@
+name: Release
+
+'on':
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Release tag (for example v1.2.3); defaults to the dispatched tag when available'
+        required: false
+        type: string
+      version:
+        description: 'Release version without the leading v; used when tag_name is omitted'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag_name || github.ref }}
+          fetch-depth: 0
+
+      - name: Resolve release version
+        id: version
+        shell: bash
+        env:
+          INPUT_TAG_NAME: ${{ github.event.inputs.tag_name }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+            TAG="$GITHUB_REF_NAME"
+            VERSION="${TAG#v}"
+          else
+            TAG="${INPUT_TAG_NAME:-}"
+            VERSION="${INPUT_VERSION:-}"
+
+            if [[ -z "$TAG" && "$GITHUB_REF_TYPE" == "tag" ]]; then
+              TAG="$GITHUB_REF_NAME"
+            fi
+
+            if [[ -z "$TAG" && -z "$VERSION" ]]; then
+              echo "::error::workflow_dispatch requires tag_name, version, or a tag ref" >&2
+              exit 1
+            fi
+
+            if [[ -z "$TAG" ]]; then
+              TAG="v${VERSION}"
+            fi
+
+            if [[ -z "$VERSION" ]]; then
+              VERSION="${TAG#v}"
+            fi
+          fi
+
+          if [[ "$TAG" != v* ]]; then
+            echo "::error::release tag must start with v: $TAG" >&2
+            exit 1
+          fi
+
+          if [[ "$TAG" != "v${VERSION}" ]]; then
+            echo "::error::tag_name and version do not match: $TAG vs $VERSION" >&2
+            exit 1
+          fi
+
+          VERSION_PATTERN='^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z][0-9A-Za-z.-]*)?$'
+          if [[ ! "$VERSION" =~ $VERSION_PATTERN ]]; then
+            echo "::error::version must use semantic version format, got: $VERSION" >&2
+            exit 1
+          fi
+
+          case "$VERSION" in
+            *-alpha*|*-beta*|*-rc*) PRERELEASE=true ;;
+            *) PRERELEASE=false ;;
+          esac
+
+          {
+            printf 'tag=%s\n' "$TAG"
+            printf 'version=%s\n' "$VERSION"
+            printf 'build_number=%s\n' "$GITHUB_RUN_NUMBER"
+            printf 'prerelease=%s\n' "$PRERELEASE"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Resolved $TAG (version $VERSION, build $GITHUB_RUN_NUMBER, prerelease=$PRERELEASE)"
+
+      - name: Run Swift tests
+        run: swift test
+
+      - name: Import Developer ID certificate when configured
+        shell: bash
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "$APPLE_SIGNING_IDENTITY" && -z "$APPLE_CERTIFICATE_P12_BASE64" && -z "$APPLE_CERTIFICATE_PASSWORD" ]]; then
+            printf 'SIGNING_MODE=ad-hoc\n' >> "$GITHUB_ENV"
+            echo "Developer ID signing secrets are not configured; using ad-hoc signing."
+            exit 0
+          fi
+
+          if [[ -z "$APPLE_SIGNING_IDENTITY" || -z "$APPLE_CERTIFICATE_P12_BASE64" || -z "$APPLE_CERTIFICATE_PASSWORD" ]]; then
+            echo "::error::APPLE_SIGNING_IDENTITY, APPLE_CERTIFICATE_P12_BASE64, and APPLE_CERTIFICATE_PASSWORD must all be configured" >&2
+            exit 1
+          fi
+
+          KEYCHAIN_PATH="$RUNNER_TEMP/plane2surge-signing.keychain-db"
+          CERTIFICATE_PATH="$RUNNER_TEMP/plane2surge-signing.p12"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
+          echo "::add-mask::$KEYCHAIN_PASSWORD"
+
+          printf '%s' "$APPLE_CERTIFICATE_P12_BASE64" | /usr/bin/base64 -D > "$CERTIFICATE_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security import "$CERTIFICATE_PATH" \
+            -k "$KEYCHAIN_PATH" \
+            -P "$APPLE_CERTIFICATE_PASSWORD" \
+            -T /usr/bin/codesign \
+            -T /usr/bin/security
+          security set-key-partition-list \
+            -S apple-tool:,apple:,codesign: \
+            -s \
+            -k "$KEYCHAIN_PASSWORD" \
+            "$KEYCHAIN_PATH" >/dev/null
+          rm -f "$CERTIFICATE_PATH"
+
+          {
+            printf 'APPLE_SIGNING_IDENTITY=%s\n' "$APPLE_SIGNING_IDENTITY"
+            printf 'APPLE_SIGNING_KEYCHAIN=%s\n' "$KEYCHAIN_PATH"
+            printf 'SIGNING_MODE=developer-id\n'
+          } >> "$GITHUB_ENV"
+
+          echo "Imported the Developer ID signing certificate."
+
+      - name: Build and sign app
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          BUILD_NUMBER: ${{ steps.version.outputs.build_number }}
+        run: |
+          scripts/bundle_app.sh \
+            --version "$VERSION" \
+            --build-number "$BUILD_NUMBER" \
+            --output-dir dist \
+            --arch arm64
+
+      - name: Notarize and staple app when configured
+        shell: bash
+        env:
+          APPLE_NOTARY_APPLE_ID: ${{ secrets.APPLE_NOTARY_APPLE_ID }}
+          APPLE_NOTARY_PASSWORD: ${{ secrets.APPLE_NOTARY_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "$APPLE_NOTARY_APPLE_ID" && -z "$APPLE_NOTARY_PASSWORD" && -z "$APPLE_TEAM_ID" ]]; then
+            printf 'NOTARIZED=false\n' >> "$GITHUB_ENV"
+            echo "Apple notarization secrets are not configured; skipping notarization."
+            exit 0
+          fi
+
+          if [[ -z "$APPLE_NOTARY_APPLE_ID" || -z "$APPLE_NOTARY_PASSWORD" || -z "$APPLE_TEAM_ID" ]]; then
+            echo "::error::APPLE_NOTARY_APPLE_ID, APPLE_NOTARY_PASSWORD, and APPLE_TEAM_ID must all be configured" >&2
+            exit 1
+          fi
+
+          if [[ "${SIGNING_MODE:-}" != "developer-id" ]]; then
+            echo "::error::notarization requires a complete Developer ID signing configuration" >&2
+            exit 1
+          fi
+
+          APP_PATH="dist/Plane2Surge.app"
+          NOTARIZATION_ZIP="$RUNNER_TEMP/Plane2Surge-notarization.zip"
+          NOTARY_PROFILE="plane2surge-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          cleanup_notarization() {
+            rm -f "$NOTARIZATION_ZIP"
+          }
+          trap cleanup_notarization EXIT
+
+          ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "$NOTARIZATION_ZIP"
+          xcrun notarytool store-credentials "$NOTARY_PROFILE" \
+            --apple-id "$APPLE_NOTARY_APPLE_ID" \
+            --password "$APPLE_NOTARY_PASSWORD" \
+            --team-id "$APPLE_TEAM_ID"
+          xcrun notarytool submit "$NOTARIZATION_ZIP" \
+            --keychain-profile "$NOTARY_PROFILE" \
+            --wait
+          xcrun stapler staple "$APP_PATH"
+          xcrun stapler validate "$APP_PATH"
+
+          printf 'NOTARIZED=true\n' >> "$GITHUB_ENV"
+          echo "Notarization succeeded and the app ticket was stapled."
+
+      - name: Package release artifacts
+        id: package
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          scripts/package_release.sh \
+            --app dist/Plane2Surge.app \
+            --version "$VERSION" \
+            --arch arm64 \
+            --output-dir dist
+
+          ARTIFACT_BASENAME="Plane2Surge-v${VERSION}-macos-arm64"
+          ZIP_PATH="dist/${ARTIFACT_BASENAME}.zip"
+          DMG_PATH="dist/${ARTIFACT_BASENAME}.dmg"
+          CHECKSUM_PATH="dist/SHA256SUMS.txt"
+
+          APP_SIZE="$(du -sh dist/Plane2Surge.app | awk '{print $1}')"
+          ZIP_SIZE="$(du -sh "$ZIP_PATH" | awk '{print $1}')"
+          DMG_SIZE="$(du -sh "$DMG_PATH" | awk '{print $1}')"
+
+          {
+            printf 'app_size=%s\n' "$APP_SIZE"
+            printf 'zip_size=%s\n' "$ZIP_SIZE"
+            printf 'dmg_size=%s\n' "$DMG_SIZE"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            printf '## Plane2Surge v%s\n\n' "$VERSION"
+            printf '| Artifact | Size |\n'
+            printf '| --- | ---: |\n'
+            printf '| `Plane2Surge.app` | %s |\n' "$APP_SIZE"
+            printf '| `%s.zip` | %s |\n' "$ARTIFACT_BASENAME" "$ZIP_SIZE"
+            printf '| `%s.dmg` | %s |\n' "$ARTIFACT_BASENAME" "$DMG_SIZE"
+            printf '\nChecksums: `%s`\n' "$CHECKSUM_PATH"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
+          PRERELEASE: ${{ steps.version.outputs.prerelease }}
+          APP_SIZE: ${{ steps.package.outputs.app_size }}
+          ZIP_SIZE: ${{ steps.package.outputs.zip_size }}
+          DMG_SIZE: ${{ steps.package.outputs.dmg_size }}
+        run: |
+          set -euo pipefail
+
+          ARTIFACT_BASENAME="Plane2Surge-v${VERSION}-macos-arm64"
+          ZIP_PATH="dist/${ARTIFACT_BASENAME}.zip"
+          DMG_PATH="dist/${ARTIFACT_BASENAME}.dmg"
+          CHECKSUM_PATH="dist/SHA256SUMS.txt"
+          MARKER="<!-- plane2surge-release-artifacts -->"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              "$ZIP_PATH" \
+              "$DMG_PATH" \
+              "$CHECKSUM_PATH" \
+              --clobber
+          else
+            create_args=(
+              release create "$TAG"
+              "$ZIP_PATH"
+              "$DMG_PATH"
+              "$CHECKSUM_PATH"
+              --target "$GITHUB_SHA"
+              --title "Plane2Surge v${VERSION}"
+              --generate-notes
+            )
+            if [[ "$PRERELEASE" == "true" ]]; then
+              create_args+=(--prerelease)
+            fi
+            gh "${create_args[@]}"
+          fi
+
+          if [[ "$PRERELEASE" == "true" ]]; then
+            gh release edit "$TAG" --prerelease
+          else
+            gh release edit "$TAG" --prerelease=false
+          fi
+
+          BODY_PATH="$RUNNER_TEMP/plane2surge-release-body.md"
+          BASE_BODY_PATH="$RUNNER_TEMP/plane2surge-release-base.md"
+          gh release view "$TAG" --json body --jq .body > "$BODY_PATH"
+          awk -v marker="$MARKER" '$0 == marker { exit } { print }' "$BODY_PATH" > "$BASE_BODY_PATH"
+
+          {
+            cat "$BASE_BODY_PATH"
+            printf '\n%s\n\n' "$MARKER"
+            printf '### Release Artifacts\n\n'
+            printf '| Artifact | Size |\n'
+            printf '| --- | ---: |\n'
+            printf '| `Plane2Surge.app` | %s |\n' "$APP_SIZE"
+            printf '| `%s.zip` | %s |\n' "$ARTIFACT_BASENAME" "$ZIP_SIZE"
+            printf '| `%s.dmg` | %s |\n' "$ARTIFACT_BASENAME" "$DMG_SIZE"
+            printf '\n### Installation\n\n'
+            printf -- '- Download the DMG and drag `Plane2Surge.app` into Applications, or extract the ZIP archive.\n'
+
+            if [[ "${NOTARIZED:-false}" == "true" ]]; then
+              printf -- '- This build is Developer ID signed, notarized by Apple, and has a stapled app ticket.\n'
+            elif [[ "${SIGNING_MODE:-ad-hoc}" == "developer-id" ]]; then
+              printf -- '- This build is Developer ID signed but not notarized. If Gatekeeper blocks the first launch, run:\n\n'
+              printf '  ```bash\n'
+              printf '  xattr -dr com.apple.quarantine /Applications/Plane2Surge.app\n'
+              printf '  ```\n'
+            else
+              printf -- '- This build uses an ad-hoc signature and is not notarized. If Gatekeeper blocks the first launch, run:\n\n'
+              printf '  ```bash\n'
+              printf '  xattr -dr com.apple.quarantine /Applications/Plane2Surge.app\n'
+              printf '  ```\n'
+            fi
+          } > "$BODY_PATH"
+
+          gh release edit "$TAG" --notes-file "$BODY_PATH"
+
+      - name: Remove temporary signing keychain
+        if: always()
+        shell: bash
+        run: |
+          KEYCHAIN_PATH="$RUNNER_TEMP/plane2surge-signing.keychain-db"
+          if [[ -f "$KEYCHAIN_PATH" ]]; then
+            security delete-keychain "$KEYCHAIN_PATH" || true
+          fi
+          rm -f \
+            "$RUNNER_TEMP/plane2surge-signing.p12" \
+            "$RUNNER_TEMP/Plane2Surge-notarization.zip"
