@@ -33,6 +33,8 @@ struct AIAssistSheetView: View {
     @State private var manualErrorMessage: String?
     @State private var didCopyPrompt = false
     @State private var showPromptPreview = false
+    @State private var codexLogText = ""
+    @State private var showFailedCodexLog = false
     @State private var generationTask: Task<Void, Never>?
 
     var body: some View {
@@ -41,20 +43,18 @@ struct AIAssistSheetView: View {
 
             Divider()
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    loadContent
-                    stagePanel
-                }
-                .padding(20)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            VStack(alignment: .leading, spacing: 16) {
+                loadContent
+                stagePanel
             }
+            .padding(20)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
 
             Divider()
 
             footer
         }
-        .frame(width: 900, height: 740)
+        .frame(minWidth: 820, idealWidth: 900, minHeight: 620, idealHeight: 740)
         .background(Color(nsColor: .windowBackgroundColor))
         .interactiveDismissDisabled(isBusy)
         .task {
@@ -169,7 +169,7 @@ struct AIAssistSheetView: View {
                     .font(.callout.weight(.medium))
                     .foregroundStyle(.secondary)
             }
-            .frame(maxWidth: .infinity, minHeight: 250)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(
                 Color(nsColor: .controlBackgroundColor),
                 in: RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -199,9 +199,11 @@ struct AIAssistSheetView: View {
                     .buttonStyle(.borderedProminent)
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
 
         case .loaded:
             nodeSection
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
     }
 
@@ -241,7 +243,7 @@ struct AIAssistSheetView: View {
             Text("没有可用于辅助配置的节点")
                 .font(.callout)
                 .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, minHeight: 220)
+                .frame(maxWidth: .infinity, minHeight: 180, maxHeight: .infinity)
                 .background(
                     Color(nsColor: .controlBackgroundColor),
                     in: RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -262,7 +264,7 @@ struct AIAssistSheetView: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
-            .frame(maxWidth: .infinity, minHeight: 220)
+            .frame(maxWidth: .infinity, minHeight: 180, maxHeight: .infinity)
             .background(
                 Color(nsColor: .controlBackgroundColor),
                 in: RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -289,7 +291,7 @@ struct AIAssistSheetView: View {
                     }
                 }
             }
-            .frame(height: 255)
+            .frame(maxWidth: .infinity, minHeight: 180, maxHeight: .infinity)
             .background(
                 Color(nsColor: .controlBackgroundColor),
                 in: RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -311,10 +313,10 @@ struct AIAssistSheetView: View {
             EmptyView()
 
         case .checkingCLI:
-            progressCard("正在检测 Codex CLI...")
+            progressCard("正在检测 Codex CLI...", showLiveLog: false)
 
         case .runningCodex:
-            progressCard("正在调用 Codex CLI 生成配置...")
+            progressCard("正在调用 Codex CLI 生成配置...", showLiveLog: true)
 
         case .codexFailed(let message):
             VStack(alignment: .leading, spacing: 12) {
@@ -323,6 +325,36 @@ struct AIAssistSheetView: View {
                     message: message,
                     style: .error
                 )
+
+                if !codexLogText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    HStack(spacing: 8) {
+                        Button {
+                            showFailedCodexLog.toggle()
+                        } label: {
+                            Label(
+                                showFailedCodexLog ? "收起执行日志" : "查看执行日志",
+                                systemImage: showFailedCodexLog ? "chevron.up" : "chevron.down"
+                            )
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button {
+                            copyCodexLog()
+                        } label: {
+                            Label("复制日志", systemImage: "doc.on.doc")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Spacer()
+                    }
+
+                    if showFailedCodexLog {
+                        codexLogConsole(height: 140)
+                    }
+                }
+
                 HStack {
                     Spacer()
                     Button {
@@ -342,20 +374,36 @@ struct AIAssistSheetView: View {
         }
     }
 
-    private func progressCard(_ message: String) -> some View {
-        HStack(spacing: 12) {
-            ProgressView()
-                .controlSize(.small)
+    private func progressCard(_ message: String, showLiveLog: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                ProgressView()
+                    .controlSize(.small)
 
-            VStack(alignment: .leading, spacing: 3) {
-                Text(message)
-                    .font(.callout.weight(.medium))
-                Text("请稍候，可在下方取消当前任务。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(message)
+                        .font(.callout.weight(.medium))
+                    Text("请稍候，可在下方取消当前任务。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                if showLiveLog && !codexLogText.isEmpty {
+                    Button {
+                        copyCodexLog()
+                    } label: {
+                        Label("复制日志", systemImage: "doc.on.doc")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
             }
 
-            Spacer()
+            if showLiveLog {
+                codexLogConsole(height: 170)
+            }
         }
         .padding(14)
         .background(
@@ -368,6 +416,44 @@ struct AIAssistSheetView: View {
                     Color.accentColor.opacity(0.20),
                     lineWidth: 1
                 )
+        }
+    }
+
+    private func codexLogConsole(height: CGFloat) -> some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(
+                        codexLogText.isEmpty
+                            ? "等待 Codex CLI 输出日志..."
+                            : codexLogText
+                    )
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(codexLogText.isEmpty ? .secondary : .primary)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+
+                    Color.clear
+                        .frame(height: 1)
+                        .id("codex-log-bottom")
+                }
+            }
+            .frame(height: height)
+            .background(
+                Color(nsColor: .textBackgroundColor),
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(
+                        Color(nsColor: .separatorColor).opacity(0.55),
+                        lineWidth: 1
+                    )
+            }
+            .onChange(of: codexLogText) { _, _ in
+                proxy.scrollTo("codex-log-bottom", anchor: .bottom)
+            }
         }
     }
 
@@ -414,7 +500,7 @@ struct AIAssistSheetView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(10)
                 }
-                .frame(height: 130)
+                .frame(height: 110)
                 .background(
                     Color(nsColor: .textBackgroundColor),
                     in: RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -435,7 +521,7 @@ struct AIAssistSheetView: View {
 
                 TextEditor(text: $manualJSONText)
                     .font(.system(.callout, design: .monospaced))
-                    .frame(minHeight: 140)
+                    .frame(height: 120)
                     .scrollContentBackground(.hidden)
                     .padding(8)
                     .background(
@@ -702,6 +788,8 @@ struct AIAssistSheetView: View {
         let nodesSnapshot = nodes
         generationTask?.cancel()
         manualErrorMessage = nil
+        codexLogText = ""
+        showFailedCodexLog = false
         stage = .checkingCLI
 
         generationTask = Task {
@@ -715,7 +803,10 @@ struct AIAssistSheetView: View {
                 do {
                     let outcome = try await viewModel.runCodexAssistAndApply(
                         nodes: nodesSnapshot,
-                        source: source
+                        source: source,
+                        onLogOutput: { chunk in
+                            appendCodexLog(chunk)
+                        }
                     )
                     guard !Task.isCancelled else {
                         return
@@ -771,6 +862,21 @@ struct AIAssistSheetView: View {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         didCopyPrompt = pasteboard.setString(manualPrompt, forType: .string)
+    }
+
+    private func appendCodexLog(_ chunk: String) {
+        guard !chunk.isEmpty else { return }
+        codexLogText.append(chunk)
+        let maxCharacters = 100_000
+        if codexLogText.count > maxCharacters {
+            codexLogText = String(codexLogText.suffix(maxCharacters))
+        }
+    }
+
+    private func copyCodexLog() {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        _ = pasteboard.setString(codexLogText, forType: .string)
     }
 
     private func pasteFromClipboard() {

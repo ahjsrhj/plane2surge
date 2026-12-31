@@ -400,7 +400,8 @@ final class AppViewModel: ObservableObject {
 
     func runCodexAssistAndApply(
         nodes: [AssistNodeItem],
-        source: SubscriptionSource
+        source: SubscriptionSource,
+        onLogOutput: (@MainActor @Sendable (String) -> Void)? = nil
     ) async throws -> AIAssistApplyOutcome {
         let outputFilePath = "/tmp/plane2surge-ai-assist-\(UUID().uuidString).json"
         let prompt = promptBuilder.buildPrompt(
@@ -408,10 +409,18 @@ final class AppViewModel: ObservableObject {
             source: source,
             outputMode: .codexCLI(outputFilePath: outputFilePath)
         )
+        let outputHandler: (@Sendable (String) -> Void)? = onLogOutput.map { handler in
+            { @Sendable chunk in
+                Task { @MainActor in
+                    handler(chunk)
+                }
+            }
+        }
         let output = try await codexRunner.run(
             prompt: prompt,
             outputFilePath: outputFilePath,
-            timeoutSeconds: 180
+            timeoutSeconds: 180,
+            onOutput: outputHandler
         )
         try Task.checkCancellation()
         return try applyAssistOutput(

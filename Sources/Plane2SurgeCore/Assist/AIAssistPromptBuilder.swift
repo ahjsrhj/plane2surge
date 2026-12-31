@@ -10,6 +10,11 @@ public struct AIAssistPromptBuilder: Sendable {
     ) -> String {
         let disabledNodes = nodes.filter { !$0.isEnabled }
         let renamedNodes = nodes.filter(\.isRenamed)
+        var seenUnmodified = Set<String>()
+        let unmodifiedNodeNames = nodes
+            .filter { $0.isEnabled && !$0.isRenamed }
+            .map(\.originalName)
+            .filter { seenUnmodified.insert($0).inserted }
         var subscriptionLines = [
             "- 分组名：\(source.groupName)",
             "- showCountryEmoji：\(source.showCountryEmoji ? "true" : "false")",
@@ -25,21 +30,11 @@ public struct AIAssistPromptBuilder: Sendable {
             "## 订阅信息\n\(formatLines(subscriptionLines))",
             nodeSection(title: "已关闭节点", nodes: disabledNodes),
             renamedSection(nodes: renamedNodes),
+            """
+            ## 未修改的保留节点名称（用于识别整体命名格式与规律，以及避免禁用关键词误杀）
+            \(formatLines(unmodifiedNodeNames.isEmpty ? ["（无）"] : unmodifiedNodeNames.map { "- \($0)" }))
+            """,
         ]
-
-        if !disabledNodes.isEmpty {
-            var seen = Set<String>()
-            let retainedNames = nodes
-                .filter(\.isEnabled)
-                .map(\.originalName)
-                .filter { seen.insert($0).inserted }
-            sections.append(
-                """
-                ## 其他保留节点名参考（仅用于对比提取不误杀保留节点的禁用关键词）
-                \(formatLines(retainedNames.isEmpty ? ["（无）"] : retainedNames.map { "- \($0)" }))
-                """
-            )
-        }
 
         sections.append(Self.rules)
         sections.append(Self.decisions)
@@ -96,9 +91,10 @@ public struct AIAssistPromptBuilder: Sendable {
 
     private static let decisions = """
     ## 生成策略
-    - 若存在已修改期望名节点，自主判断使用 regex 还是 javascript，让规则链或 JS 函数体能实现期望名并合理泛化；renameMode 必须为对应模式，且给出对应 renameRules 或 renameScript。
+    - 若存在已修改期望名节点，自主判断使用 regex 还是 javascript；renameMode 必须为对应模式，且给出对应 renameRules 或 renameScript。
+    - 【核心泛化要求】用户修改的节点只是格式样例，严禁为每个节点单独写精准匹配整段节点名的规则，也严禁在 JS 中通过精确节点名 if/switch 或全名映射表逐个枚举。必须结合「未修改的保留节点名称」观察整个订阅的共同命名结构（如前缀、分隔符、地区、编号、版本号、后缀等），用通配/模糊模式（如捕获组、\\d+、通用正则或通用字符串解析）把同一类格式的所有节点一次性统一转换；只有存在多种明显不同格式模板时，才按格式类别编写少量规则。
     - 若没有任何改名，renameMode 必须为 null，renameRules 和 renameScript 均为 null，不要为了关闭节点而生成重命名配置。
-    - 从已关闭节点提取区别于其他保留节点的关键词到 excludeKeywords，尽量覆盖关闭节点且不得误杀保留节点。不要机械使用整段节点名，也不要使用所有节点共有的词。无关闭节点时 excludeKeywords 为 []。
+    - 从已关闭节点提取区别于「未修改的保留节点名称」与「已修改期望名节点」的通用特征关键词到 excludeKeywords，尽量覆盖全部关闭节点且不得误杀任何保留节点。不要机械使用整段节点名，也不要使用所有节点共有的词。无关闭节点时 excludeKeywords 为 []。
     - 优先 filterUseRegex=false，使用多个简单子串关键词；仅当简单子串无法准确表达时才设为 true，并为 excludeKeywords 提供合法正则。
     - summary 用简短中文说明改名方案和禁用关键词依据；没有任何变更时也要输出合法 JSON。
     """

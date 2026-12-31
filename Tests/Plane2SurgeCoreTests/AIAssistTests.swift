@@ -38,11 +38,11 @@ struct AIAssistTests {
         #expect(item.hasUserModification)
     }
 
-    @Test("提示词仅列变更节点，保留节点参考去重，并包含完整规则")
+    @Test("提示词包含变更节点与去重后的未修改保留节点名称，并强调泛化匹配与完整规则")
     func promptContainsOnlyChangesAndCompleteRules() {
         var nodes = makeNodes()
         nodes[2].isEnabled = false
-        nodes[0].expectedName = "香港专线"
+        nodes[0].expectedName = "香港 01-专线"
         let prompt = AIAssistPromptBuilder().buildPrompt(
             nodes: nodes,
             source: makeSource(),
@@ -50,11 +50,13 @@ struct AIAssistTests {
         )
 
         #expect(prompt.contains("过期专用"))
-        #expect(prompt.contains("香港 01 -> 香港专线"))
+        #expect(prompt.contains("香港 01 -> 香港 01-专线"))
         #expect(!prompt.contains("日本 02 ->"))
-        let retainedSection = prompt.components(separatedBy: "其他保留节点名参考").last ?? ""
-        #expect(retainedSection.components(separatedBy: "- 香港 01").count == 2)
-        #expect(prompt.contains("其他保留节点名参考"))
+        let unmodifiedSection = prompt.components(separatedBy: "## 未修改的保留节点名称").last ?? ""
+        #expect(unmodifiedSection.contains("- 日本 02"))
+        #expect(unmodifiedSection.components(separatedBy: "- 香港 01").count == 2)
+        #expect(prompt.contains("核心泛化要求"))
+        #expect(prompt.contains("严禁为每个节点单独写精准匹配整段节点名的规则"))
         #expect(prompt.contains("$1、$2"))
         for placeholder in ["{groupName}", "{protocol}", "{index}", "{index2}"] {
             #expect(prompt.contains(placeholder))
@@ -70,16 +72,19 @@ struct AIAssistTests {
         #expect(prompt.contains("```json"))
     }
 
-    @Test("无关闭节点不带对比参考；未改名要求 renameMode 为 null")
-    func promptWithoutDisabledNodesOmitsReference() {
-        let nodes = makeNodes()
+    @Test("无关闭节点时仍附带未修改的保留节点名称以便归纳格式规律；未改名要求 renameMode 为 null")
+    func promptWithoutDisabledNodesStillIncludesUnmodifiedNames() {
+        var nodes = makeNodes()
+        nodes[0].expectedName = "HK-01"
         let prompt = AIAssistPromptBuilder().buildPrompt(
             nodes: nodes,
             source: makeSource(),
             outputMode: .manualJSON
         )
 
-        #expect(!prompt.contains("其他保留节点名参考"))
+        let unmodifiedSection = prompt.components(separatedBy: "## 未修改的保留节点名称").last ?? ""
+        #expect(unmodifiedSection.contains("- 日本 02"))
+        #expect(unmodifiedSection.contains("- 过期专用"))
         #expect(prompt.contains("若没有任何改名，renameMode 必须为 null"))
         #expect(prompt.components(separatedBy: "## 已关闭节点").last?.contains("（无）") == true)
     }
@@ -460,6 +465,38 @@ struct AIAssistTests {
         #expect(result == #"{"summary":"来自最终回复"}"#)
     }
 
+    @Test("Codex 执行期间实时回调日志输出并剥离 ANSI 转义序列")
+    func codexStreamsOutputLogsInRealTime() async throws {
+        let fixture = try AIAssistFixture()
+        defer { fixture.cleanup() }
+        let cli = try fixture.makeScript(
+            name: "codex-stream",
+            body: """
+            cat >/dev/null
+            printf '\\033[32m第一阶段日志\\033[0m\\n' >&2
+            /bin/sleep 0.2
+            printf '第二阶段日志\\n' >&2
+            printf '{"summary":"流式完成"}'
+            """
+        )
+        let collector = LogCollector()
+        let result = try await fixture.runner(cli: cli).run(
+            prompt: "prompt",
+            outputFilePath: fixture.root.appendingPathComponent("fallback.json").path,
+            timeoutSeconds: 5,
+            onOutput: { chunk in
+                collector.append(chunk)
+            }
+        )
+
+        #expect(result == #"{"summary":"流式完成"}"#)
+        let fullLog = collector.fullText
+        #expect(fullLog.contains("第一阶段日志"))
+        #expect(fullLog.contains("第二阶段日志"))
+        #expect(!fullLog.contains("\u{1B}[32m"))
+        #expect(collector.chunkCount >= 2)
+    }
+
     @Test("Codex 非零退出包含 stderr；空输出和超时均报错")
     func codexFailureEmptyOutputAndTimeout() async throws {
         let fixture = try AIAssistFixture()
@@ -536,5 +573,28 @@ private struct AIAssistFixture {
 
     func cleanup() {
         try? FileManager.default.removeItem(at: root)
+    }
+}
+
+private final class LogCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var chunks: [String] = []
+
+    var chunkCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return chunks.count
+    }
+
+    var fullText: String {
+        lock.lock()
+        defer { lock.unlock() }
+        return chunks.joined()
+    }
+
+    func append(_ chunk: String) {
+        lock.lock()
+        chunks.append(chunk)
+        lock.unlock()
     }
 }

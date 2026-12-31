@@ -43,7 +43,8 @@ struct AIAssistViewModelTests {
         let loader = MockSubscriptionNodeLoader(nodes: nodes)
         let codexRunner = MockCodexCLIRunner(
             installed: true,
-            result: .success(codexOutput)
+            result: .success(codexOutput),
+            streamedLogs: ["开始分析节点...\n", "已生成规则。\n"]
         )
         let configApplier = SpyConfigApplier()
         let (viewModel, store, rootURL) = try makeViewModel(
@@ -63,10 +64,16 @@ struct AIAssistViewModelTests {
         #expect(loadedSourceIDs == [sourceID])
         #expect(await viewModel.isCodexCLIInstalled())
 
+        var receivedLogs: [String] = []
         let outcome = try await viewModel.runCodexAssistAndApply(
             nodes: modifiedNodes,
-            source: source
+            source: source,
+            onLogOutput: { chunk in
+                receivedLogs.append(chunk)
+            }
         )
+        await Task.yield()
+        #expect(receivedLogs.joined() == "开始分析节点...\n已生成规则。\n")
 
         let calls = await codexRunner.calls
         #expect(calls.count == 1)
@@ -349,14 +356,17 @@ private actor MockCodexCLIRunner: CodexCLIRunning {
 
     private let installed: Bool
     private let result: Result<String, AIAssistError>
+    private let streamedLogs: [String]
     private(set) var calls: [Call] = []
 
     init(
         installed: Bool,
-        result: Result<String, AIAssistError>
+        result: Result<String, AIAssistError>,
+        streamedLogs: [String] = []
     ) {
         self.installed = installed
         self.result = result
+        self.streamedLogs = streamedLogs
     }
 
     func isInstalled() async -> Bool {
@@ -366,7 +376,8 @@ private actor MockCodexCLIRunner: CodexCLIRunning {
     func run(
         prompt: String,
         outputFilePath: String,
-        timeoutSeconds: TimeInterval
+        timeoutSeconds: TimeInterval,
+        onOutput: (@Sendable (String) -> Void)?
     ) async throws -> String {
         calls.append(
             Call(
@@ -375,6 +386,9 @@ private actor MockCodexCLIRunner: CodexCLIRunning {
                 timeoutSeconds: timeoutSeconds
             )
         )
+        for chunk in streamedLogs {
+            onOutput?(chunk)
+        }
         return try result.get()
     }
 }

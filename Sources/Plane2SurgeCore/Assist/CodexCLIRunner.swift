@@ -7,8 +7,24 @@ public protocol CodexCLIRunning: Sendable {
     func run(
         prompt: String,
         outputFilePath: String,
-        timeoutSeconds: TimeInterval
+        timeoutSeconds: TimeInterval,
+        onOutput: (@Sendable (String) -> Void)?
     ) async throws -> String
+}
+
+public extension CodexCLIRunning {
+    func run(
+        prompt: String,
+        outputFilePath: String,
+        timeoutSeconds: TimeInterval
+    ) async throws -> String {
+        try await run(
+            prompt: prompt,
+            outputFilePath: outputFilePath,
+            timeoutSeconds: timeoutSeconds,
+            onOutput: nil
+        )
+    }
 }
 
 public struct CodexCLIRunner: CodexCLIRunning {
@@ -75,7 +91,8 @@ public struct CodexCLIRunner: CodexCLIRunning {
     public func run(
         prompt: String,
         outputFilePath: String,
-        timeoutSeconds: TimeInterval = 180
+        timeoutSeconds: TimeInterval = 180,
+        onOutput: (@Sendable (String) -> Void)? = nil
     ) async throws -> String {
         guard let executablePath = await locateExecutable() else {
             throw AIAssistError.codexNotInstalled
@@ -125,7 +142,8 @@ public struct CodexCLIRunner: CodexCLIRunning {
             stderrURL: stderrURL,
             workingDirectoryURL: temporaryDirectory,
             timeoutSeconds: timeout,
-            environment: environmentWithExecutablePath(executablePath)
+            environment: environmentWithExecutablePath(executablePath),
+            onOutput: onOutput
         )
 
         if let launchError = result.launchError {
@@ -222,7 +240,8 @@ private final class CodexProcessControl: @unchecked Sendable {
         stderrURL: URL? = nil,
         workingDirectoryURL: URL? = nil,
         timeoutSeconds: TimeInterval,
-        environment: [String: String]
+        environment: [String: String],
+        onOutput: (@Sendable (String) -> Void)? = nil
     ) async -> CodexProcessResult {
         let fileManager = FileManager.default
         let outputDirectory = fileManager.temporaryDirectory
@@ -253,6 +272,24 @@ private final class CodexProcessControl: @unchecked Sendable {
         }
 
         let control = CodexProcessControl()
+        let streamTailer = onOutput.map { callback in
+            CodexLogTailer(
+                urls: [actualStderrURL, actualStdoutURL],
+                onOutput: callback
+            )
+        }
+        let tailTask: Task<Void, Never>? = streamTailer.map { tailer in
+            Task.detached(priority: .utility) {
+                while !Task.isCancelled {
+                    tailer.poll(flushIncompleteUTF8: false)
+                    do {
+                        try await Task.sleep(for: .milliseconds(80))
+                    } catch {
+                        break
+                    }
+                }
+            }
+        }
         let runTask = Task.detached(priority: .userInitiated) {
             control.run(
                 executableURL: executableURL,
@@ -285,6 +322,11 @@ private final class CodexProcessControl: @unchecked Sendable {
             control.requestTermination(reason: .cancelled)
         }
         timeoutTask.cancel()
+        tailTask?.cancel()
+        if let tailTask {
+            _ = await tailTask.value
+        }
+        streamTailer?.poll(flushIncompleteUTF8: true)
         return result
     }
 
@@ -373,5 +415,88 @@ private final class CodexProcessControl: @unchecked Sendable {
     private static func readOutput(at url: URL) -> String {
         guard let data = try? Data(contentsOf: url) else { return "" }
         return String(decoding: data, as: UTF8.self)
+    }
+}
+
+private final class CodexLogTailer: @unchecked Sendable {
+    private static let ansiEscapeRegex = try? NSRegularExpression(
+        pattern: "\u{1B}\\[[0-9;?]*[ -/]*[@-~]"
+    )
+
+    private let urls: [URL]
+    private let onOutput: @Sendable (String) -> Void
+    private let lock = NSLock()
+    private var offsets: [URL: Int] = [:]
+
+    init(urls: [URL], onOutput: @escaping @Sendable (String) -> Void) {
+        self.urls = urls
+        self.onOutput = onOutput
+    }
+
+    func poll(flushIncompleteUTF8: Bool) {
+        lock.lock()
+        var emittedChunks: [String] = []
+        for url in urls {
+            guard let data = try? Data(contentsOf: url) else {
+                continue
+            }
+            let currentOffset = offsets[url] ?? 0
+            guard data.count > currentOffset else {
+                continue
+            }
+            let rawSlice = data[currentOffset..<data.count]
+            let validByteCount = flushIncompleteUTF8
+                ? rawSlice.count
+                : Self.completeUTF8PrefixCount(in: rawSlice)
+            guard validByteCount > 0 else {
+                continue
+            }
+            let endOffset = currentOffset + validByteCount
+            offsets[url] = endOffset
+            let decoded = String(decoding: data[currentOffset..<endOffset], as: UTF8.self)
+            let cleaned = Self.stripANSIEscapes(decoded)
+            if !cleaned.isEmpty {
+                emittedChunks.append(cleaned)
+            }
+        }
+        lock.unlock()
+
+        for chunk in emittedChunks {
+            onOutput(chunk)
+        }
+    }
+
+    private static func completeUTF8PrefixCount(in slice: Data.SubSequence) -> Int {
+        let count = slice.count
+        guard count > 0 else { return 0 }
+
+        let maxTrailingCheck = min(count, 4)
+        for trailingLength in 1...maxTrailingCheck {
+            let startIndex = slice.index(slice.endIndex, offsetBy: -trailingLength)
+            let leadByte = slice[startIndex]
+            if leadByte & 0b1000_0000 == 0 {
+                return count
+            }
+            if leadByte & 0b1100_0000 == 0b1100_0000 {
+                let expectedLength: Int
+                if leadByte & 0b1110_0000 == 0b1100_0000 {
+                    expectedLength = 2
+                } else if leadByte & 0b1111_0000 == 0b1110_0000 {
+                    expectedLength = 3
+                } else if leadByte & 0b1111_1000 == 0b1111_0000 {
+                    expectedLength = 4
+                } else {
+                    return count
+                }
+                return trailingLength < expectedLength ? count - trailingLength : count
+            }
+        }
+        return count
+    }
+
+    private static func stripANSIEscapes(_ text: String) -> String {
+        guard let regex = ansiEscapeRegex else { return text }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.stringByReplacingMatches(in: text, range: range, withTemplate: "")
     }
 }
