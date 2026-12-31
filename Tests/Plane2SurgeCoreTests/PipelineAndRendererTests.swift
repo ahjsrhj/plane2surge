@@ -1602,7 +1602,7 @@ struct PipelineAndRendererTests {
         )
         nodes.append(socks5TLS)
 
-        var http = makeNode(
+        let http = makeNode(
             name: "加拿大01",
             protocolType: .http,
             sourceID: sourceAID,

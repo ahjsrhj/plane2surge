@@ -80,7 +80,7 @@ public struct EmojiProcessor: Sendable {
             return cleanName
         }
 
-        if cleanName == emoji || cleanName.hasPrefix(emoji) {
+        if cleanName.contains(emoji) {
             return cleanName
         }
 

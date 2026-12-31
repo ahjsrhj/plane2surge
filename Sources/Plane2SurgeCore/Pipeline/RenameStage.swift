@@ -1,4 +1,5 @@
 import Foundation
+import JavaScriptCore
 
 public struct RenameOutcome: Sendable, Equatable {
     public var name: String
@@ -115,6 +116,164 @@ public struct RenameStage: Sendable {
         )
     }
 
+    public func renameWithScript(
+        name: String,
+        originalName: String,
+        leadingEmoji: String?,
+        script: String,
+        groupName: String,
+        protocolName: String,
+        index: Int
+    ) -> RenameOutcome {
+        guard !script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return RenameOutcome(name: name)
+        }
+
+        // 每个节点使用独立的 JSContext，避免脚本全局状态在节点间泄漏或互相污染。
+        guard let context = JSContext() else {
+            return RenameOutcome(
+                name: name,
+                warnings: ["无法创建 JavaScript 执行环境，已回退原名称"]
+            )
+        }
+
+        let wrappedScript = """
+        (function(name, originalName, leadingEmoji, groupName, protocol, index, index2) {
+        \(script)
+        })
+        """
+        let functionValue = context.evaluateScript(wrappedScript)
+        if let exception = context.exception {
+            context.exception = nil
+            let detail = describeJSException(exception)
+            return RenameOutcome(
+                name: name,
+                warnings: ["JS 脚本语法错误，已回退原名称：\(detail)"]
+            )
+        }
+
+        guard let function = functionValue, !function.isUndefined, !function.isNull else {
+            return RenameOutcome(
+                name: name,
+                warnings: ["JS 脚本无法解析为可执行函数，已回退原名称"]
+            )
+        }
+
+        let arguments: [Any] = [
+            name,
+            originalName,
+            leadingEmoji ?? "",
+            groupName,
+            protocolName,
+            index,
+            String(format: "%02d", index),
+        ]
+        let result = function.call(withArguments: arguments)
+        if let exception = context.exception {
+            context.exception = nil
+            let detail = describeJSException(exception)
+            return RenameOutcome(
+                name: name,
+                warnings: ["JS 脚本运行异常，已回退原名称：\(detail)"]
+            )
+        }
+
+        guard let result, !result.isUndefined else {
+            return RenameOutcome(
+                name: name,
+                warnings: ["JS 脚本未返回结果（undefined），已回退原名称"]
+            )
+        }
+        if result.isNull {
+            return RenameOutcome(
+                name: name,
+                warnings: ["JS 脚本返回了 null，已回退原名称"]
+            )
+        }
+        guard result.isString else {
+            return RenameOutcome(
+                name: name,
+                warnings: [
+                    "JS 脚本返回值不是字符串（\(describeJSValueType(result))），已回退原名称"
+                ]
+            )
+        }
+
+        let output = result.toString() ?? ""
+        guard !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return RenameOutcome(
+                name: name,
+                warnings: ["JS 脚本返回结果为空，已回退原名称"]
+            )
+        }
+
+        return RenameOutcome(name: output)
+    }
+
+    /// 统一入口：按订阅配置的命名模式生成节点名，再执行顶层国家识别与 Emoji 拼接。
+    /// TransformPipeline 与 previewRename 共用该流程，确保正则与 JS 模式行为一致。
+    public func process(
+        originalName: String,
+        source: SubscriptionSource,
+        protocolName: String,
+        index: Int,
+        countryRules: [CountryRule]
+    ) -> RenamePreviewResult {
+        let emojiProcessor = EmojiProcessor()
+        let stripped = emojiProcessor.stripLeadingEmojis(originalName)
+
+        let outcome: RenameOutcome
+        switch source.renameMode {
+        case .regex:
+            outcome = rename(
+                name: stripped.strippedText,
+                rules: source.renameRules,
+                groupName: source.groupName,
+                protocolName: protocolName,
+                index: index
+            )
+        case .javascript:
+            outcome = renameWithScript(
+                name: stripped.strippedText,
+                originalName: originalName,
+                leadingEmoji: stripped.leadingEmoji,
+                script: source.renameScript,
+                groupName: source.groupName,
+                protocolName: protocolName,
+                index: index
+            )
+        }
+
+        var detectedCountry = emojiProcessor.detectCountry(
+            in: outcome.name,
+            rules: countryRules
+        )
+        if detectedCountry == nil, let leadingEmoji = stripped.leadingEmoji {
+            detectedCountry = emojiProcessor.detectCountry(
+                in: leadingEmoji,
+                rules: countryRules
+            )
+        }
+
+        let finalName = emojiProcessor.composeName(
+            cleanName: outcome.name,
+            originalLeadingEmoji: stripped.leadingEmoji,
+            showCountryEmoji: source.showCountryEmoji,
+            countryRules: countryRules
+        )
+
+        return RenamePreviewResult(
+            originalName: originalName,
+            leadingEmoji: stripped.leadingEmoji,
+            afterEmojiRemoval: stripped.strippedText,
+            afterRename: outcome.name,
+            finalName: finalName,
+            detectedCountry: detectedCountry,
+            appliedRuleIDs: outcome.appliedRuleIDs,
+            warnings: outcome.warnings
+        )
+    }
+
     public func previewRename(
         sampleName: String,
         source: SubscriptionSource,
@@ -137,44 +296,35 @@ public struct RenameStage: Sendable {
         protocolType: ProxyProtocol?,
         countryRules: [CountryRule]
     ) -> RenamePreviewResult {
-        let emojiProcessor = EmojiProcessor()
-        let stripped = emojiProcessor.stripLeadingEmojis(sampleName)
-        let outcome = rename(
-            name: stripped.strippedText,
-            rules: source.renameRules,
-            groupName: source.groupName,
+        process(
+            originalName: sampleName,
+            source: source,
             protocolName: protocolType?.rawValue ?? "",
-            index: index
-        )
-
-        var detectedCountry = emojiProcessor.detectCountry(
-            in: outcome.name,
-            rules: countryRules
-        )
-        if detectedCountry == nil, let leadingEmoji = stripped.leadingEmoji {
-            detectedCountry = emojiProcessor.detectCountry(
-                in: leadingEmoji,
-                rules: countryRules
-            )
-        }
-
-        let finalName = emojiProcessor.composeName(
-            cleanName: outcome.name,
-            originalLeadingEmoji: stripped.leadingEmoji,
-            showCountryEmoji: source.showCountryEmoji,
+            index: index,
             countryRules: countryRules
         )
+    }
 
-        return RenamePreviewResult(
-            originalName: sampleName,
-            leadingEmoji: stripped.leadingEmoji,
-            afterEmojiRemoval: stripped.strippedText,
-            afterRename: outcome.name,
-            finalName: finalName,
-            detectedCountry: detectedCountry,
-            appliedRuleIDs: outcome.appliedRuleIDs,
-            warnings: outcome.warnings
-        )
+    private func describeJSException(_ exception: JSValue) -> String {
+        let description = exception.toString() ?? ""
+        let trimmed = description.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "未知异常" : trimmed
+    }
+
+    private func describeJSValueType(_ value: JSValue) -> String {
+        if value.isBoolean {
+            return "布尔值"
+        }
+        if value.isNumber {
+            return "数字"
+        }
+        if value.isArray {
+            return "数组"
+        }
+        if value.isObject {
+            return "对象"
+        }
+        return "未知类型"
     }
 
     private func expandPlaceholders(

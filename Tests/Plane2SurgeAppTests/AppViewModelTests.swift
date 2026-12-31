@@ -76,6 +76,47 @@ struct AppViewModelTests {
         )
     }
 
+    @Test("重命名沙盒支持 JS 脚本模式并反馈异常")
+    func renamePreviewSupportsJavaScriptMode() {
+        let (viewModel, _, rootURL) = makeViewModel()
+        defer {
+            try? FileManager.default.removeItem(at: rootURL)
+        }
+
+        let source = SubscriptionSource(
+            groupName: "测试组",
+            showCountryEmoji: true,
+            renameMode: .javascript,
+            renameRules: [.userExample],
+            renameScript: "return `${name}[${groupName}]`;"
+        )
+
+        let preview = viewModel.previewRename(
+            sampleName: "🇯🇵 日本02｜高级专线",
+            source: source
+        )
+        #expect(preview.originalName == "🇯🇵 日本02｜高级专线")
+        #expect(preview.afterEmojiRemoval == "日本02｜高级专线")
+        #expect(preview.afterRename == "日本02｜高级专线[测试组]")
+        #expect(preview.finalName == "🇯🇵 日本02｜高级专线[测试组]")
+        #expect(preview.detectedCountry?.code == "JP")
+        #expect(preview.warnings.isEmpty)
+
+        var brokenSource = source
+        brokenSource.renameScript = "return ("
+        let brokenPreview = viewModel.previewRename(
+            sampleName: "日本01",
+            source: brokenSource
+        )
+        #expect(brokenPreview.afterRename == "日本01")
+        #expect(brokenPreview.finalName == "🇯🇵 日本01")
+        #expect(
+            brokenPreview.warnings.contains {
+                $0.contains("语法错误")
+            }
+        )
+    }
+
     private func makeViewModel() -> (
         viewModel: AppViewModel,
         store: ConfigStore,

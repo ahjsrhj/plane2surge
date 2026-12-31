@@ -169,7 +169,7 @@ struct MainSplitView: View {
                         .foregroundStyle(.secondary)
                     Text("请选择或添加一条订阅")
                         .font(.headline)
-                    Text("每条订阅都有独立的命名规则与过滤设置。")
+                    Text("每条订阅都有独立的关键字过滤与命名规则设置。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

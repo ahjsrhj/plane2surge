@@ -34,7 +34,6 @@ public struct TransformPipeline: Sendable {
         generatedAt: Date = Date()
     ) -> GenerationReport {
         let normalizedConfig = config.normalized()
-        let emojiProcessor = EmojiProcessor()
         let filterStage = FilterStage()
         let renameStage = RenameStage()
         let sortStage = SortStage()
@@ -98,46 +97,28 @@ public struct TransformPipeline: Sendable {
             for var node in filterResult.keptNodes {
                 acceptedIndex += 1
                 let originalName = node.originalName
-                let stripped = emojiProcessor.stripLeadingEmojis(originalName)
-                let renameOutcome = renameStage.rename(
-                    name: stripped.strippedText,
-                    rules: source.renameRules,
-                    groupName: source.groupName,
+                let renameResult = renameStage.process(
+                    originalName: originalName,
+                    source: source,
                     protocolName: node.protocolType.rawValue,
-                    index: acceptedIndex
+                    index: acceptedIndex,
+                    countryRules: countryRules
                 )
-                for warning in renameOutcome.warnings {
+                for warning in renameResult.warnings {
                     warnings.append("\(prefix): \(warning)")
                 }
 
-                var detectedCountry = emojiProcessor.detectCountry(
-                    in: renameOutcome.name,
-                    rules: countryRules
-                )
-                if detectedCountry == nil, let leadingEmoji = stripped.leadingEmoji {
-                    detectedCountry = emojiProcessor.detectCountry(
-                        in: leadingEmoji,
-                        rules: countryRules
-                    )
-                }
-
-                let composedName = emojiProcessor.composeName(
-                    cleanName: renameOutcome.name,
-                    originalLeadingEmoji: stripped.leadingEmoji,
-                    showCountryEmoji: source.showCountryEmoji,
-                    countryRules: countryRules
-                )
-                node.originalName = composedName
+                node.originalName = renameResult.finalName
 
                 workingNodes.append(
                     WorkingNode(
                         node: node,
                         originalName: originalName,
-                        nameAfterEmojiRemoval: stripped.strippedText,
-                        nameAfterRename: renameOutcome.name,
-                        appliedRuleIDs: renameOutcome.appliedRuleIDs,
-                        notes: renameOutcome.warnings,
-                        detectedCountryCode: detectedCountry?.code
+                        nameAfterEmojiRemoval: renameResult.afterEmojiRemoval,
+                        nameAfterRename: renameResult.afterRename,
+                        appliedRuleIDs: renameResult.appliedRuleIDs,
+                        notes: renameResult.warnings,
+                        detectedCountryCode: renameResult.detectedCountry?.code
                     )
                 )
             }
