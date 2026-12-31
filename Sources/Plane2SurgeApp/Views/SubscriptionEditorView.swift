@@ -10,6 +10,7 @@ struct SubscriptionEditorView: View {
 
     @State private var isURLVisible = false
     @State private var sampleName = "🇯🇵 日本02｜高级专线"
+    @State private var isAIAssistPresented = false
 
     private let customUserAgentTag = "__custom_user_agent__"
     private let userAgentPresets = [
@@ -40,6 +41,12 @@ struct SubscriptionEditorView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .background(Color(nsColor: .windowBackgroundColor))
+        .sheet(isPresented: $isAIAssistPresented) {
+            AIAssistSheetView(
+                viewModel: viewModel,
+                subscriptionID: subscription.id
+            )
+        }
     }
 
     private var basicCard: some View {
@@ -135,6 +142,28 @@ struct SubscriptionEditorView: View {
                     }
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                }
+
+                Divider()
+
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("根据节点关闭与改名操作自动生成过滤和命名规则")
+                            .font(.subheadline.weight(.medium))
+                        Text("使用本机 Codex CLI 生成，或复制提示词给外部 AI 后粘贴 JSON。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Spacer(minLength: 12)
+
+                    Button {
+                        isAIAssistPresented = true
+                    } label: {
+                        Label("辅助配置", systemImage: "wand.and.stars")
+                    }
+                    .buttonStyle(.bordered)
+                    .help("打开辅助配置弹窗")
                 }
             }
         }

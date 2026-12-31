@@ -65,6 +65,10 @@ final class AppViewModel: ObservableObject {
     private let profileWriter: ProfileWriter
     private let cliRunner: SurgeCLIRunner
     private let renameStage: RenameStage
+    private let nodeLoader: any SubscriptionNodeLoading
+    private let codexRunner: any CodexCLIRunning
+    private let promptBuilder: AIAssistPromptBuilder
+    private let configApplier: any AIAssistConfigApplying
     private var persistenceTask: Task<Void, Never>?
     private var hasPendingPersistence = false
     private var isInitializing = true
@@ -73,7 +77,11 @@ final class AppViewModel: ObservableObject {
         store: ConfigStore = ConfigStore(),
         generationService: GenerationService = GenerationService(),
         profileWriter: ProfileWriter = ProfileWriter(),
-        cliRunner: SurgeCLIRunner = SurgeCLIRunner()
+        cliRunner: SurgeCLIRunner = SurgeCLIRunner(),
+        nodeLoader: any SubscriptionNodeLoading = SubscriptionNodeLoader(),
+        codexRunner: any CodexCLIRunning = CodexCLIRunner(),
+        promptBuilder: AIAssistPromptBuilder = AIAssistPromptBuilder(),
+        configApplier: any AIAssistConfigApplying = AIAssistConfigApplier()
     ) {
         let loadedConfig = store.load()
 
@@ -82,6 +90,10 @@ final class AppViewModel: ObservableObject {
         self.profileWriter = profileWriter
         self.cliRunner = cliRunner
         self.renameStage = RenameStage()
+        self.nodeLoader = nodeLoader
+        self.codexRunner = codexRunner
+        self.promptBuilder = promptBuilder
+        self.configApplier = configApplier
         self.config = loadedConfig
         self.selection = .subscription(
             loadedConfig.subscriptions.first?.id ?? SubscriptionSource.defaultID
@@ -363,6 +375,68 @@ final class AppViewModel: ObservableObject {
             index: index,
             countryRules: CountryRule.builtInPresets
         )
+    }
+
+    func loadAssistNodes(
+        for source: SubscriptionSource
+    ) async throws -> [AssistNodeItem] {
+        try await nodeLoader.loadNodes(for: source)
+    }
+
+    func isCodexCLIInstalled() async -> Bool {
+        await codexRunner.isInstalled()
+    }
+
+    func buildManualAssistPrompt(
+        nodes: [AssistNodeItem],
+        source: SubscriptionSource
+    ) -> String {
+        promptBuilder.buildPrompt(
+            nodes: nodes,
+            source: source,
+            outputMode: .manualJSON
+        )
+    }
+
+    func runCodexAssistAndApply(
+        nodes: [AssistNodeItem],
+        source: SubscriptionSource
+    ) async throws -> AIAssistApplyOutcome {
+        let outputFilePath = "/tmp/plane2surge-ai-assist-\(UUID().uuidString).json"
+        let prompt = promptBuilder.buildPrompt(
+            nodes: nodes,
+            source: source,
+            outputMode: .codexCLI(outputFilePath: outputFilePath)
+        )
+        let output = try await codexRunner.run(
+            prompt: prompt,
+            outputFilePath: outputFilePath,
+            timeoutSeconds: 180
+        )
+        try Task.checkCancellation()
+        return try applyAssistOutput(
+            output,
+            to: source
+        )
+    }
+
+    func applyManualAssistJSON(
+        _ text: String,
+        to source: SubscriptionSource
+    ) throws -> AIAssistApplyOutcome {
+        try applyAssistOutput(text, to: source)
+    }
+
+    private func applyAssistOutput(
+        _ text: String,
+        to source: SubscriptionSource
+    ) throws -> AIAssistApplyOutcome {
+        let currentSource = subscription(id: source.id) ?? source
+        let outcome = try configApplier.parseAndApply(text, to: currentSource)
+        updateSubscription(id: source.id) { subscription in
+            subscription = outcome.updatedSource
+        }
+        return outcome
     }
 
     func flushPendingConfig() {
